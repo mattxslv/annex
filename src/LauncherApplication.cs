@@ -29,6 +29,7 @@ sealed class LauncherApplication : IDisposable
     uint child;
     long lastAttempt;
     bool wantReconnect, ending, inFlight, promptOpen, setupReady, settingUp, viewerShown, signingOut, passwordUnverified, reachedDesktop;
+    bool explicitExit, reclaimedOrphan;
     long signOutStarted, childSince;
     bool HelperStarting { get { return clock.ElapsedMilliseconds - childSince < 60000; } }
     int lastState;
@@ -45,6 +46,7 @@ sealed class LauncherApplication : IDisposable
         tray = new NotifyIcon { Icon = icon, Visible = true, Text = "Annex" };
         menu.Renderer = Theme.MenuRenderer();
         menu.Items.Add("Show Annex", null, delegate { Show(); });
+        menu.Items.Add("Minimize to tray", null, delegate { MinimizeToTray(); });
         menu.Items.Add("Reconnect", null, delegate { Reconnect(); });
         menu.Items.Add("Forget saved password", null, delegate {
             bool cleared = Program.ClearPassword();
@@ -52,7 +54,7 @@ sealed class LauncherApplication : IDisposable
         });
         menu.Items.Add("End session (closes games)", null, delegate { EndSession(); });
         // Close after the tray menu has finished closing, not from inside its click.
-        menu.Items.Add("Exit viewer", null, delegate { window.BeginInvoke(new Action(window.Close)); });
+        menu.Items.Add("Exit viewer", null, delegate { explicitExit = true; window.BeginInvoke(new Action(window.Close)); });
         tray.ContextMenuStrip = menu; tray.DoubleClick += delegate { Show(); };
         window.ConnectRequested += delegate { Connect(); };
         window.ReconnectRequested += delegate { Reconnect(); };
@@ -73,12 +75,20 @@ sealed class LauncherApplication : IDisposable
             if (url != null) TryOpen(url);
         };
         window.EndSessionRequested += delegate { EndSession(); };
-        window.MinimizeRequested += delegate { window.WindowState = FormWindowState.Minimized; };
+        window.MinimizeRequested += delegate { MinimizeToTray(); };
         window.Resize += delegate {
             if (window.WindowState != FormWindowState.Minimized) return;
-            window.Hide(); tray.ShowBalloonTip(1500, "Annex", "Still attached. Double-click the tray icon to restore the viewer.", ToolTipIcon.Info);
+            window.WindowState = FormWindowState.Normal;
+            MinimizeToTray();
         };
-        window.FormClosing += delegate { ending = true; wantReconnect = false; requests.Close(); timer.Stop(); watch.Stop(); tray.Visible = false; };
+        window.FormClosing += (s, e) => {
+            if (!ending && !explicitExit && e.CloseReason == CloseReason.UserClosing && State() == 1) {
+                e.Cancel = true;
+                MinimizeToTray();
+                return;
+            }
+            ending = true; wantReconnect = false; requests.Close(); timer.Stop(); watch.Stop(); tray.Visible = false;
+        };
         window.Shown += delegate { DiscoverBeforeConnect(); };
         watch.Tick += delegate { if (viewerShown && !ending && State() != 1) { viewerShown = false; window.ShowGuidance("One moment...", "Checking the Annex desktop."); } };
         timer.Tick += delegate { long t = clock.ElapsedMilliseconds; Poll(); long took = clock.ElapsedMilliseconds - t; if (took > 300) Program.Log("slow poll: " + took + " ms"); };
@@ -88,6 +98,10 @@ sealed class LauncherApplication : IDisposable
         var account = SignInAccount.Current(); bool gpu = HardwareGraphics.Enabled();
         Program.Log("start: " + WindowsVersion() + ", child sessions " + (known ? enabled.ToString() : "unknown") + ", hardware graphics policy " + gpu + ", Microsoft account " + account.MicrosoftAccount + ", Hello-only sign-in " + account.PasswordlessOnly + ", helper startup disabled " + HelperStartup.Disabled());
         if (setupReady && !gpu) { graphicsNotice = "The Annex desktop may be drawn without your graphics card (slow on Windows 10). Choose Setup / repair to fix it."; window.SetNotice(graphicsNotice); }
+        if (setupReady && Program.FindUserChildSessions().Length > 0) {
+            window.SetOrphanedSession(true);
+            window.SetNotice("An existing Annex desktop session was detected. Choose Start desktop to attach or End session to close it.");
+        }
         if (!setupReady) {
             window.SetSession("Setup required", known ? "Windows child sessions are not enabled yet." : "Windows could not report child-session support. Check launcher.log.", false, false);
             window.ShowGuidance("One-time desktop setup", "Run scripts\\setup.ps1 once: it enables the Windows Annex desktop and registers the Annex helper. Setup / repair re-applies the Windows settings later. Windows may ask for administrator approval. A streaming host is optional.");
@@ -112,7 +126,13 @@ sealed class LauncherApplication : IDisposable
         catch (ObjectDisposedException ex) { if (!window.IsDisposed) throw; Program.Log("ignored after close: " + ex.Message.Split('\n')[0]); }
         return 0;
     }
-    void Show() { window.Show(); window.WindowState = FormWindowState.Normal; window.Activate(); }
+    void Show() { window.RestoreFromTray(); }
+    void MinimizeToTray()
+    {
+        if (window.ParkedInTray) return;
+        window.ParkToTray();
+        tray.ShowBalloonTip(1500, "Annex", "Still attached in the background. Double-click the tray icon to restore the viewer.", ToolTipIcon.Info);
+    }
     bool TryOpen(string target)
     {
         try { Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); return true; }
@@ -200,7 +220,7 @@ sealed class LauncherApplication : IDisposable
         if (state == 0 && !reachedDesktop && SignInFailure.IsSignInFailure(disconnectReason)) { lastState = state; SignInRefused(disconnectReason); return; }
         if (state == 0 && passwordUnverified && !reachedDesktop && clock.ElapsedMilliseconds - lastAttempt > 3000) { lastState = state; SignInFailed(); return; }
         if (state == 1 && !reachedDesktop) {
-            reachedDesktop = true;
+            reachedDesktop = true; reclaimedOrphan = false;
             // Replace any earlier "Sign-in failed" notice.
             window.SetNotice((passwordUnverified ? "Signed in. Your password is saved for next time." : "Signed in.") + (graphicsNotice != null ? " " + graphicsNotice : ""));
             if (passwordUnverified) { Program.SavePassword(password); passwordUnverified = false; }
@@ -210,8 +230,11 @@ sealed class LauncherApplication : IDisposable
         if (state == 1 && !viewerShown) { viewerShown = true; window.RevealViewer(); }
         else if (state != 1 && viewerShown) { viewerShown = false; window.ShowGuidance("Reconnecting...", "The viewer lost its connection. Your Annex desktop and its apps keep running."); }
         if (state == 1) {
+            window.SetOrphanedSession(false);
             uint found;
             if (HostNative.WTSGetChildSessionId(out found) && PeerIdentity.IsTarget(found, (uint)HostNative.CurrentSession(), HostNative.WTSGetActiveConsoleSessionId())) actual = found;
+        } else if (state == 0) {
+            window.SetOrphanedSession(Program.FindUserChildSessions().Length > 0);
         }
         HostSnapshot pending = LauncherPolicy.ForSession(host, child, actual);
         if (!Object.ReferenceEquals(host, pending)) { host = pending; window.SetHost(host); }
@@ -359,12 +382,24 @@ sealed class LauncherApplication : IDisposable
         FlushPending();
     }
     // The Annex desktop was signed out (End session, or Sign out inside it): close instead of
-    // reconnecting, which would start a fresh desktop.
+    // reconnecting, which would start a fresh desktop. On Windows 11 builds where a wedged
+    // DisconnectedLoggedOn child session rejects attachment (0x80004005 / 0x800708CA -> reason 12/18),
+    // automatically reclaim the wedged session once and retry connecting.
     bool SignedOut()
     {
         int reason = -1;
         try { reason = (int)ocx.ExtendedDisconnectReason; } catch (Exception) { }
         Program.Log("viewer disconnected, extended reason " + reason);
+        if (!reachedDesktop && !reclaimedOrphan && (reason == 12 || reason == 18 || reason == 5) && Program.FindUserChildSessions().Length > 0) {
+            reclaimedOrphan = true;
+            Program.Log("reclaiming wedged child session after extended reason " + reason);
+            window.SetNotice("Reclaiming a wedged background session and opening a clean Annex desktop...");
+            Program.LogoffAllUserChildSessions(true);
+            window.SetOrphanedSession(false);
+            lastAttempt = clock.ElapsedMilliseconds - 6001;
+            wantReconnect = true;
+            return true;
+        }
         if (reason != 2 && reason != 12) return false;
         ReturnToStart("The Annex desktop was signed out. Start a new one when you're ready.");
         return true;
@@ -400,21 +435,32 @@ sealed class LauncherApplication : IDisposable
     }
     void EndSession()
     {
-        var approval = new SessionConfirmation(requests, child);
-        if (ending || promptOpen || !approval.CanProceed(child) || !StillConnected(approval.Child)) return;
+        bool live = child != 0 && StillConnected(child);
+        UserChildSession[] orphans = live ? new UserChildSession[0] : Program.FindUserChildSessions();
+        if (ending || promptOpen || (!live && orphans.Length == 0)) return;
+        var approval = live ? new SessionConfirmation(requests, child) : null;
+        if (live && !approval.CanProceed(child)) return;
+        if (window.ParkedInTray) window.RestoreFromTray();
         promptOpen = true;
         bool answer;
         try { answer = AnnexDialog.Ask(window, "End the Annex session?", "This signs out the Annex desktop. Games and apps running in it will close. Annex stays open so you can start a new one.", "Sign out", "Cancel", true); }
         finally { promptOpen = false; }
         if (!answer) return;
-        if (!approval.CanProceed(child) || !StillConnected(approval.Child)) {
+        if (live && (!approval.CanProceed(child) || !StillConnected(approval.Child))) {
             window.SetNotice("The desktop connection changed. Review it and choose End session again."); return;
+        }
+        if (!live) {
+            Program.LogoffAllUserChildSessions(true);
+            window.SetOrphanedSession(false);
+            ReturnToStart("The Annex desktop was signed out. Start a new one when you're ready.");
+            return;
         }
         bool previousReconnect = wantReconnect; ending = true; wantReconnect = false; requests.Update(0, false); DropPending(); window.SetEnding(true);
         // Cover the viewer first: it paints white while the desktop signs out.
         viewerShown = false; window.ShowGuidance("Signing out...", "Closing the Annex desktop and the apps running in it."); window.Update();
         try {
             new ChildSessionController(Program.GetChildSessionId, Program.LogoffChildSession).EndConfirmedSession(approval.Child, (uint)HostNative.CurrentSession(), HostNative.WTSGetActiveConsoleSessionId());
+            Program.LogoffAllUserChildSessions(false);
             signingOut = true; signOutStarted = clock.ElapsedMilliseconds;
             window.SetNotice("Signing out the Annex desktop...");
         }

@@ -49,6 +49,13 @@ public class RdpBox : AxHost
     public object Ocx { get { return GetOcx(); } }
 }
 
+internal struct UserChildSession
+{
+    public readonly uint SessionId;
+    public readonly int State;
+    public UserChildSession(uint sessionId, int state) { SessionId = sessionId; State = state; }
+}
+
 static class Program
 {
     [DllImport("user32.dll")] static extern void DisableProcessWindowsGhosting();
@@ -60,8 +67,22 @@ static class Program
     static extern bool WTSGetChildSessionId(out uint sessionId);
     [DllImport("wtsapi32.dll", SetLastError = true)]
     static extern bool WTSLogoffSession(IntPtr server, uint sessionId, bool wait);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr sessionInfo, out int count);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WTSQuerySessionInformation(IntPtr server, uint sessionId, int infoClass, out IntPtr buffer, out uint bytesReturned);
+    [DllImport("wtsapi32.dll")]
+    static extern void WTSFreeMemory(IntPtr memory);
     [DllImport("kernel32.dll")]
     static extern uint WTSGetActiveConsoleSessionId();
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTS_SESSION_INFO
+    {
+        public uint SessionId;
+        public string WinStationName;
+        public int State;
+    }
 
     static string baseDir = AppDomain.CurrentDomain.BaseDirectory;
     static string logPath = Path.Combine(baseDir, "launcher.log");
@@ -106,6 +127,54 @@ static class Program
     {
         if (!WTSLogoffSession(IntPtr.Zero, sessionId, false)) throw new Win32Exception(Marshal.GetLastWin32Error());
         Log("signout requested for child session " + sessionId);
+    }
+
+    internal static UserChildSession[] FindUserChildSessions()
+    {
+        var found = new System.Collections.Generic.List<UserChildSession>();
+        IntPtr sessions; int count;
+        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out sessions, out count)) return found.ToArray();
+        try {
+            uint current = (uint)HostNative.CurrentSession();
+            uint console = WTSGetActiveConsoleSessionId();
+            string expectedUser = Environment.UserName;
+            int stride = Marshal.SizeOf(typeof(WTS_SESSION_INFO));
+            for (int i = 0; i < count; i++) {
+                var info = (WTS_SESSION_INFO)Marshal.PtrToStructure(IntPtr.Add(sessions, i * stride), typeof(WTS_SESSION_INFO));
+                if (!PeerIdentity.IsTarget(info.SessionId, current, console)) continue;
+                IntPtr buffer; uint bytes;
+                if (!WTSQuerySessionInformation(IntPtr.Zero, info.SessionId, 5 /* WTSUserName */, out buffer, out bytes)) continue;
+                try {
+                    string user = Marshal.PtrToStringUni(buffer);
+                    if (string.Equals(user, expectedUser, StringComparison.OrdinalIgnoreCase))
+                        found.Add(new UserChildSession(info.SessionId, info.State));
+                }
+                finally { WTSFreeMemory(buffer); }
+            }
+        }
+        finally { WTSFreeMemory(sessions); }
+        return found.ToArray();
+    }
+
+    internal static int LogoffAllUserChildSessions(bool wait)
+    {
+        var targets = new System.Collections.Generic.HashSet<uint>();
+        uint current = (uint)HostNative.CurrentSession();
+        uint console = WTSGetActiveConsoleSessionId();
+        foreach (UserChildSession item in FindUserChildSessions()) targets.Add(item.SessionId);
+        uint reported;
+        if (WTSGetChildSessionId(out reported) && PeerIdentity.IsTarget(reported, current, console)) targets.Add(reported);
+        int signedOut = 0;
+        foreach (uint target in targets) {
+            if (WTSLogoffSession(IntPtr.Zero, target, wait)) {
+                signedOut++;
+                Log("signout requested for child session " + target + " (wait=" + wait + ")");
+            } else {
+                int err = Marshal.GetLastWin32Error();
+                if (err != 2 && err != 1168 && err != 7022) Log("signout failed for child session " + target + ": error " + err);
+            }
+        }
+        return signedOut;
     }
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]

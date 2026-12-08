@@ -2,7 +2,18 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
+
+[ComImport, Guid("56FDF344-FD6D-11d0-958A-006097C9A090"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface ITaskbarList
+{
+    void HrInit();
+    void AddTab(IntPtr hwnd);
+    void DeleteTab(IntPtr hwnd);
+    void ActivateTab(IntPtr hwnd);
+    void SetActiveAlt(IntPtr hwnd);
+}
 
 sealed class LauncherWindow : Form
 {
@@ -20,8 +31,10 @@ sealed class LauncherWindow : Form
     readonly ToolStripStatusLabel footer;
     readonly ToolTip tips = new ToolTip();
     HostSnapshot host = new HostSnapshot(HostState.Waiting, "Start the Annex desktop to check its Sunshine instance.", 0);
-    bool connected, busy, ending, showPairingHelp, setupReady = true;
-    bool hasSelection;
+    bool connected, busy, ending, showPairingHelp, setupReady = true, orphanedSession;
+    bool hasSelection, parkedInTray, parkedMaximized;
+    Rectangle parkedBounds;
+    int savedExStyle;
     string hostName;
     public event EventHandler ConnectRequested, ReconnectRequested, StartHostRequested, SettingsRequested, EndSessionRequested, GuideRequested, MinimizeRequested;
     public event EventHandler RefreshHostsRequested, BrowseHostRequested, OpenAppRequested;
@@ -224,12 +237,13 @@ sealed class LauncherWindow : Form
         copyAddress.Enabled = connected && !ending && host.State == HostState.Running && HostConfiguration.IsValidPort(host.BasePort);
         copySettings.Enabled = connected && !ending && LauncherPolicy.SettingsUrl(host) != null;
         desktop.Tag = !connected; StyleButton(desktop);
-        endSession.Enabled = connected && !ending && !Preview;
+        endSession.Enabled = (connected || orphanedSession) && !ending && !Preview;
         openApp.Enabled = connected && !busy && !ending;
         refreshHosts.Enabled = browseHost.Enabled = hostChoice.Enabled = connected && !busy && !ending;
     }
     public void SetBusy(bool value) { busy = value; UpdateActions(); }
     public void SetEnding(bool value) { ending = value; UpdateActions(); }
+    public void SetOrphanedSession(bool value) { if (orphanedSession == value) return; orphanedSession = value; UpdateActions(); }
     public bool LabelPreview = true; // README screenshots turn the "Preview mode" prefix off
     public void SetNotice(string message) { footer.Text = Preview && LabelPreview ? "Preview mode - " + message : message; }
     public void SetSession(string title, string detail, bool attached, bool ready)
@@ -277,6 +291,76 @@ sealed class LauncherWindow : Form
         viewer = control; viewer.Dock = DockStyle.Fill; viewer.BackColor = Color.Black; workspace.Controls.Add(viewer); placeholder.BringToFront();
     }
     public void RevealViewer() { if (viewer != null) { viewer.BringToFront(); placeholder.Visible = false; } }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    const int GWL_EXSTYLE = -20;
+    const int WS_EX_TOOLWINDOW = 0x00000080;
+    const int WS_EX_APPWINDOW = 0x00040000;
+    const uint SWP_NOSIZE = 0x0001, SWP_NOACTIVATE = 0x0010, SWP_FRAMECHANGED = 0x0020;
+    static readonly IntPtr HWND_BOTTOM = new IntPtr(1), HWND_TOP = IntPtr.Zero;
+
+    static void SetTaskbarTab(IntPtr hwnd, bool visible)
+    {
+        try {
+            Type clsid = Type.GetTypeFromCLSID(new Guid("56FDF344-FD6D-11d0-958A-006097C9A090"));
+            if (clsid == null) return;
+            var list = (ITaskbarList)Activator.CreateInstance(clsid);
+            list.HrInit();
+            if (visible) list.AddTab(hwnd); else list.DeleteTab(hwnd);
+        } catch { }
+    }
+
+    public bool ParkedInTray { get { return parkedInTray; } }
+
+    // Parks off-screen without WS_MINIMIZE or SW_HIDE (and without toggling Form.ShowInTaskbar, which
+    // calls RecreateHandle and destroys AxHost). Keeps the RDP ActiveX hardware framebuffer live so
+    // Windows 11 IddCx swapchain watchdogs never trip while 3D games run in the background.
+    public void ParkToTray()
+    {
+        if (parkedInTray) return;
+        IntPtr hwnd = Handle;
+        parkedMaximized = WindowState == FormWindowState.Maximized;
+        if (parkedMaximized) WindowState = FormWindowState.Normal;
+        parkedBounds = Bounds;
+        savedExStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt32();
+        int toolStyle = (savedExStyle | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
+        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(toolStyle));
+        SetTaskbarTab(hwnd, false);
+        SetWindowPos(hwnd, HWND_BOTTOM, -16000, -16000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        parkedInTray = true;
+    }
+
+    public void RestoreFromTray()
+    {
+        if (!Visible) Show();
+        if (parkedInTray && IsHandleCreated) {
+            IntPtr hwnd = Handle;
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(savedExStyle));
+            SetWindowPos(hwnd, HWND_TOP, parkedBounds.X, parkedBounds.Y, parkedBounds.Width, parkedBounds.Height, SWP_FRAMECHANGED);
+            SetTaskbarTab(hwnd, true);
+            parkedInTray = false;
+            if (parkedMaximized) WindowState = FormWindowState.Maximized;
+        } else if (WindowState == FormWindowState.Minimized) {
+            WindowState = FormWindowState.Normal;
+        }
+        Activate();
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (!Preview && m.Msg == 0x0112 && (m.WParam.ToInt64() & 0xFFF0) == 0xF020) {
+            Raise(MinimizeRequested);
+            return;
+        }
+        base.WndProc(ref m);
+    }
+
     protected override void Dispose(bool disposing) { if (disposing) tips.Dispose(); base.Dispose(disposing); }
 }
 

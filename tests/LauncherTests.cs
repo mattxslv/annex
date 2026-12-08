@@ -252,6 +252,39 @@ static class LauncherTests
                 Assert(steps.Steps.Length == 4 && !steps.Steps[1].StartsWith("2."), "steps were not split into numbered cards");
             }
         });
+        check("orphaned session enables End session action while disconnected", delegate {
+            using (var form = new LauncherWindow(false)) {
+                form.SetSession("Not connected", "", false, true);
+                Button end = FindButton(form, "End session...");
+                Assert(end != null && !end.Enabled, "End session enabled with no session");
+                form.SetOrphanedSession(true);
+                Assert(end.Enabled, "End session remained disabled when orphaned session exists");
+                form.SetOrphanedSession(false);
+                Assert(!end.Enabled, "End session remained enabled after orphan cleared");
+            }
+        });
+        check("ParkToTray keeps viewer unminimized and visible with intact workspace bounds", delegate {
+            using (var form = new LauncherWindow(false))
+            using (var dummy = new Panel()) {
+                form.ShowInTaskbar = false;
+                form.StartPosition = FormStartPosition.Manual;
+                form.Bounds = new System.Drawing.Rectangle(120, 140, 960, 680);
+                form.AttachViewer(dummy);
+                form.RevealViewer();
+                form.Show();
+                Application.DoEvents();
+                System.Drawing.Size beforeSize = dummy.ClientSize;
+                form.ParkToTray();
+                Assert(form.ParkedInTray, "ParkedInTray flag not set");
+                Assert(form.WindowState == FormWindowState.Normal, "ParkToTray entered Minimized state");
+                Assert(form.Visible && dummy.Visible, "ParkToTray hid control hierarchy");
+                Assert(dummy.ClientSize == beforeSize && beforeSize.Width > 200, "ParkToTray collapsed viewer size");
+                Assert(form.Left <= -15000, "ParkToTray did not move window off-screen");
+                form.RestoreFromTray();
+                Assert(!form.ParkedInTray && form.Left == 120 && form.Top == 140, "RestoreFromTray did not restore bounds");
+                form.Close();
+            }
+        });
     }
     public sealed class InputSettings { public int KeyboardHookMode { get; set; } }
     public sealed class InputClient {

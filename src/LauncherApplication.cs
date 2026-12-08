@@ -145,14 +145,14 @@ sealed class LauncherApplication : IDisposable
         reachedDesktop = false; disconnectReason = 0;
         try {
             if (rdp == null) {
-                rdp = new RdpBox(); window.AttachViewer(rdp); rdp.CreateControl(); ocx = rdp.Ocx;
+                rdp = new RdpBox(); window.AttachViewer(rdp); ocx = rdp.EnsureOcx();
                 // A refused password must come back to Annex as a disconnect. Windows' own "Your credentials did not
                 // work" prompt would block the viewer, and whatever is typed there never reaches Annex.
-                try { ((IMsRdpClientNonScriptable5)rdp.Ocx).put_AllowPromptingForCredentials(false); }
+                try { ((IMsRdpClientNonScriptable5)ocx).put_AllowPromptingForCredentials(false); }
                 catch (Exception ex) { Program.Log("credential prompt setting: " + ex.Message); }
-                try { disconnectEvents = new AxHost.ConnectionPointCookie(rdp.Ocx, new RdpDisconnectSink(reason => { disconnectReason = reason; Program.Log("viewer disconnect reason " + reason); }), typeof(IRdpClientEvents)); }
+                try { disconnectEvents = new AxHost.ConnectionPointCookie(ocx, new RdpDisconnectSink(reason => { disconnectReason = reason; Program.Log("viewer disconnect reason " + reason); }), typeof(IRdpClientEvents)); }
                 catch (Exception ex) { Program.Log("disconnect events: " + ex.Message); }
-                scale = new RdpScaleSettings(name => { object value; ((IMsRdpExtendedSettings)rdp.Ocx).get_Property(name, out value); return value; }, (name, value) => { ((IMsRdpExtendedSettings)rdp.Ocx).put_Property(name, ref value); });
+                scale = new RdpScaleSettings(name => { object value; ((IMsRdpExtendedSettings)ocx).get_Property(name, out value); return value; }, (name, value) => { ((IMsRdpExtendedSettings)ocx).put_Property(name, ref value); });
             }
             ocx.Server = "localhost"; ocx.UserName = account; ocx.AdvancedSettings2.ClearTextPassword = password;
             DisplaySettings display = DisplaySettings.Parse(null);
@@ -162,8 +162,13 @@ sealed class LauncherApplication : IDisposable
             try { ocx.AdvancedSettings2.SmartSizing = true; } catch { }
             try { scale.Apply(display.Scale); } catch (Exception ex) { Program.Log("scale: " + ex.Message); }
             try { ocx.ColorDepth = 32; } catch { }
-            try { ocx.AdvancedSettings7.EnableCredSspSupport = true; } catch { }
-            object valueChild = true; ((IMsRdpExtendedSettings)rdp.Ocx).put_Property("ConnectToChildSession", ref valueChild);
+            try { ocx.AdvancedSettings9.EnableCredSspSupport = true; }
+            catch { try { ocx.AdvancedSettings7.EnableCredSspSupport = true; } catch { } }
+            try { ocx.AdvancedSettings9.AuthenticationLevel = 0; } catch { }
+            try { ocx.AdvancedSettings9.EnableAutoReconnect = true; } catch { }
+            try { ocx.AdvancedSettings9.GrabFocusOnConnect = false; } catch { }
+            object valueChild = true; ((IMsRdpExtendedSettings)ocx).put_Property("ConnectToChildSession", ref valueChild);
+            try { object valueHw = true; ((IMsRdpExtendedSettings)ocx).put_Property("EnableHardwareMode", ref valueHw); } catch { }
             lastAttempt = clock.ElapsedMilliseconds; wantReconnect = true;
             window.SetSession("Connecting...", "Opening the second Windows desktop. Keep the viewer attached during your stream.", false, true);
             viewerShown = false; window.ShowGuidance("Connecting...", "Opening your Annex desktop. This takes a few seconds.");
@@ -176,7 +181,7 @@ sealed class LauncherApplication : IDisposable
             wantReconnect = false; Program.Log("connect failed: " + ex);
             window.SetSession("Connection failed", ex.Message, false, true);
             window.SetNotice("Check your Windows password, session support, and launcher.log, then try again.");
-            if (ocx == null && rdp != null) { rdp.Dispose(); rdp = null; }
+            if (ocx == null && rdp != null) { window.DetachViewer(rdp); rdp.Dispose(); rdp = null; }
         }
     }
     void Reconnect()

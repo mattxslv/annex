@@ -44,9 +44,17 @@ public sealed class RdpDisconnectSink : IRdpClientEvents
 
 public class RdpBox : AxHost
 {
-    // Microsoft RDP Client Control (MsTscAx)
-    public RdpBox() : base("8B918B82-7985-4C24-89DF-C33AD2BBFBCD") { }
+    // MsRdpClient10NotSafeForScripting: modern Windows 10/11 ActiveX client control.
+    public RdpBox() : base("A0C63C30-F08D-4AB4-907C-34905D770C7D") { }
     public object Ocx { get { return GetOcx(); } }
+    public object EnsureOcx()
+    {
+        for (Control parent = Parent; parent != null; parent = parent.Parent) { IntPtr ignored = parent.Handle; GC.KeepAlive(ignored); }
+        if (!IsHandleCreated) CreateHandle();
+        object instance = GetOcx();
+        if (instance == null) throw new InvalidOperationException("Windows did not create the Remote Desktop ActiveX control.");
+        return instance;
+    }
 }
 
 static class Program

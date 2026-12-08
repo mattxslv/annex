@@ -276,6 +276,13 @@ sealed class LauncherWindow : Form
     {
         viewer = control; viewer.Dock = DockStyle.Fill; viewer.BackColor = Color.Black; workspace.Controls.Add(viewer); placeholder.BringToFront();
     }
+    public void DetachViewer(Control control)
+    {
+        if (control == null) return;
+        workspace.Controls.Remove(control);
+        if (Object.ReferenceEquals(viewer, control)) viewer = null;
+        placeholder.Visible = true; placeholder.BringToFront();
+    }
     public void RevealViewer() { if (viewer != null) { viewer.BringToFront(); placeholder.Visible = false; } }
     protected override void Dispose(bool disposing) { if (disposing) tips.Dispose(); base.Dispose(disposing); }
 }

@@ -2,8 +2,10 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -104,10 +106,147 @@ static class DesktopSetup
             try { SetupState.RecordMissing(Path.Combine(plan.InstallRoot, "setup-state.json"), SetupState.NativeOriginals()); }
             catch (Exception ex) { Program.Log("setup state: " + ex.Message); }
             var result = Apply(plan, new NativeDesktopSetupActions());
+            if (result.Success && !HasAnyChildSession()) {
+                try { RepairRdpGraphicsStack(); }
+                catch (Exception ex) { Program.Log("rdpidd repair: " + ex.Message); }
+            }
             Program.Log("desktop setup: " + result.Message);
             MessageBox.Show(result.Message, "Annex setup", MessageBoxButtons.OK, result.Success ? MessageBoxIcon.Information : MessageBoxIcon.Error);
             return result.Success ? 0 : 1;
         } catch (Exception ex) { Program.Log("setup failed: " + ex.Message); MessageBox.Show(ex.Message, "Annex setup", MessageBoxButtons.OK, MessageBoxIcon.Error); return 1; }
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct WTS_SESSION_INFO_SETUP { public uint SessionId; public string WinStationName; public int State; }
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool WTSEnumerateSessions(IntPtr server, int reserved, int version, out IntPtr sessionInfo, out int count);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
+
+    // Avoid restarting TermService if any non-console user session (active or disconnected) is present.
+    static bool HasAnyChildSession()
+    {
+        uint child;
+        if (HostNative.WTSGetChildSessionId(out child) && child != 0 && child != uint.MaxValue) return true;
+        IntPtr sessions; int count;
+        if (!WTSEnumerateSessions(IntPtr.Zero, 0, 1, out sessions, out count)) return false;
+        try {
+            uint current = (uint)HostNative.CurrentSession();
+            uint console = HostNative.WTSGetActiveConsoleSessionId();
+            int stride = Marshal.SizeOf(typeof(WTS_SESSION_INFO_SETUP));
+            for (int i = 0; i < count; i++) {
+                var info = (WTS_SESSION_INFO_SETUP)Marshal.PtrToStructure(IntPtr.Add(sessions, i * stride), typeof(WTS_SESSION_INFO_SETUP));
+                if (info.SessionId == 0 || info.SessionId == current || info.SessionId == console || info.SessionId >= 65536) continue;
+                if (info.State == 0 /* Active */ || info.State == 1 /* Connected */ || info.State == 4 /* Disconnected */) return true;
+            }
+            return false;
+        }
+        finally { WTSFreeMemory(sessions); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SERVICE_STATUS
+    {
+        public uint dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode, dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SERVICE_STATUS_PROCESS
+    {
+        public uint dwServiceType, dwCurrentState, dwControlsAccepted, dwWin32ExitCode, dwServiceSpecificExitCode, dwCheckPoint, dwWaitHint, dwProcessId, dwServiceFlags;
+    }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenSCManager(string machineName, string databaseName, uint desiredAccess);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr OpenService(IntPtr scManager, string serviceName, uint desiredAccess);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool QueryServiceStatusEx(IntPtr service, int infoLevel, out SERVICE_STATUS_PROCESS buffer, uint bufSize, out uint bytesNeeded);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool ControlService(IntPtr service, uint control, out SERVICE_STATUS status);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool StartService(IntPtr service, uint numServiceArgs, IntPtr serviceArgVectors);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool CloseServiceHandle(IntPtr scObject);
+
+    static bool QueryProcessStatus(IntPtr svc, out SERVICE_STATUS_PROCESS status)
+    {
+        uint needed;
+        return QueryServiceStatusEx(svc, 0 /* SC_STATUS_PROCESS_INFO */, out status, (uint)Marshal.SizeOf(typeof(SERVICE_STATUS_PROCESS)), out needed);
+    }
+
+    static bool StopWin32Service(IntPtr scm, string name)
+    {
+        IntPtr svc = OpenService(scm, name, 0x0024 /* QUERY_STATUS | STOP */);
+        if (svc == IntPtr.Zero) return false;
+        try {
+            SERVICE_STATUS_PROCESS st;
+            if (!QueryProcessStatus(svc, out st) || st.dwCurrentState == 1 /* STOPPED */) return false;
+            SERVICE_STATUS ignored;
+            if (st.dwCurrentState != 3 /* STOP_PENDING */) ControlService(svc, 1 /* SERVICE_CONTROL_STOP */, out ignored);
+            for (int i = 0; i < 30; i++) {
+                if (!QueryProcessStatus(svc, out st) || st.dwCurrentState == 1) return true;
+                Thread.Sleep(200);
+            }
+            // After RdpIdd UMDF crash exhaustion, TermService can deadlock in STOP_PENDING.
+            // Terminate its host process only when SCM reports SERVICE_WIN32_OWN_PROCESS (0x10).
+            if (QueryProcessStatus(svc, out st) && st.dwCurrentState == 3 && (st.dwServiceType & 0x10) != 0 && st.dwProcessId != 0) {
+                try {
+                    using (var proc = Process.GetProcessById(checked((int)st.dwProcessId))) { proc.Kill(); proc.WaitForExit(3000); }
+                } catch { }
+            }
+            return true;
+        }
+        finally { CloseServiceHandle(svc); }
+    }
+
+    static void StartWin32Service(IntPtr scm, string name)
+    {
+        IntPtr svc = OpenService(scm, name, 0x0014 /* QUERY_STATUS | START */);
+        if (svc == IntPtr.Zero) return;
+        try {
+            SERVICE_STATUS_PROCESS st;
+            if (QueryProcessStatus(svc, out st) && st.dwCurrentState == 1) StartService(svc, 0, IntPtr.Zero);
+            for (int i = 0; i < 50; i++) {
+                if (QueryProcessStatus(svc, out st) && st.dwCurrentState == 4 /* RUNNING */) break;
+                Thread.Sleep(200);
+            }
+        }
+        finally { CloseServiceHandle(svc); }
+    }
+
+    // Recovers RdpIdd_IndirectDisplay + TermService after Windows 11 UMDF crash-budget exhaustion
+    // (Event 10111 / 10121 -> Waiting for graphics subsystem timeout 0x80004005).
+    static void RepairRdpGraphicsStack()
+    {
+        try {
+            using (RegistryKey pool = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\PoolRestrictions", true))
+                if (pool != null) pool.DeleteValue("rdpidd.inf#RdpIdd_Install.NT", false);
+        } catch (Exception ex) { Program.Log("pool restriction cleanup: " + ex.Message); }
+
+        string pnpUtil = Path.Combine(Environment.SystemDirectory, "pnputil.exe");
+        if (File.Exists(pnpUtil)) {
+            using (RegistryKey swd = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Enum\SWD\RemoteDisplayEnum", false)) {
+                if (swd != null) {
+                    foreach (string sub in swd.GetSubKeyNames()) {
+                        if (!sub.StartsWith("RdpIdd_IndirectDisplay", StringComparison.OrdinalIgnoreCase)) continue;
+                        var psi = new ProcessStartInfo(pnpUtil, "/remove-device \"SWD\\RemoteDisplayEnum\\" + sub + "\"") {
+                            UseShellExecute = false, CreateNoWindow = true
+                        };
+                        using (var p = Process.Start(psi)) if (p != null) p.WaitForExit(5000);
+                    }
+                }
+            }
+        }
+
+        IntPtr scm = OpenSCManager(null, null, 0x0001 /* SC_MANAGER_CONNECT */);
+        if (scm == IntPtr.Zero) return;
+        try {
+            bool hadUmRdp = StopWin32Service(scm, "UmRdpService");
+            StopWin32Service(scm, "TermService");
+            StartWin32Service(scm, "TermService");
+            if (hadUmRdp) StartWin32Service(scm, "UmRdpService");
+            Program.EnableChildSessions();
+            Program.Log("repaired RdpIdd_IndirectDisplay and restarted TermService");
+        }
+        finally { CloseServiceHandle(scm); }
     }
 }
 

@@ -252,6 +252,15 @@ static class LauncherTests
                 Assert(steps.Steps.Length == 4 && !steps.Steps[1].StartsWith("2."), "steps were not split into numbered cards");
             }
         });
+        check("RdpBox EnsureOcx creates non-null ActiveX instance even while parent form is hidden", delegate {
+            using (var form = new LauncherWindow(false))
+            using (var rdp = new RdpBox()) {
+                form.AttachViewer(rdp);
+                object ocx = rdp.EnsureOcx();
+                Assert(ocx != null && rdp.Ocx != null, "EnsureOcx left Ocx null on unshown form");
+                form.DetachViewer(rdp);
+            }
+        });
     }
     public sealed class InputSettings { public int KeyboardHookMode { get; set; } }
     public sealed class InputClient {
